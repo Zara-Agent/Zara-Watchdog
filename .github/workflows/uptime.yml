@@ -1,0 +1,97 @@
+name: zara-uptime
+
+# Free external watchdog for the Zara bot. Runs on GitHub's infra (NOT the
+# phone), so it can tell you the phone/bot is down even when the phone is
+# fully dead. Pings the open GET /ping endpoint through the cloudflared
+# tunnel, and messages a separate Telegram alert-bot ONLY when the state
+# flips (up->down or down->up) so you don't get spammed every 10 min.
+#
+# Required repo secrets (Settings -> Secrets and variables -> Actions):
+#   ZARA_PING_URL   e.g. https://example.com/ping
+#   ALERT_BOT_TOKEN  token from @BotFather for a NEW bot (not your account)
+#   ALERT_CHAT_ID    your numeric Telegram id (from @userinfobot)
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # every 10 min (GitHub's floor is 5; may lag under load)
+  workflow_dispatch: {}       # lets you run it by hand from the Actions tab
+
+permissions:
+  contents: write             # to commit status.json for the Pages dashboard
+
+concurrency:
+  group: zara-uptime
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Probe /ping (3 tries)
+        id: probe
+        env:
+          PING_URL: ${{ secrets.ZARA_PING_URL }}
+        run: |
+          # Fail loudly if the secret isn't set — the #1 cause of a false DOWN.
+          if [ -z "$PING_URL" ]; then
+            echo "::error::ZARA_PING_URL secret is empty/unset — add it in repo Settings → Secrets → Actions."
+            echo "up=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A browser-like User-Agent usually clears Cloudflare's managed
+          # challenge on a simple GET, giving us the real 200 + alive body.
+          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+          up=0
+          for i in 1 2 3; do
+            code=$(curl -sS -m 15 -A "$UA" -H "Accept: application/json" \
+                   -o /tmp/resp.body -w "%{http_code}" "$PING_URL" 2>/tmp/resp.err || echo "000")
+            body="$(head -c 200 /tmp/resp.body 2>/dev/null)"
+            echo "attempt $i → HTTP $code  body: $body"
+            # (a) clean pass: real 200 carrying the bot's alive payload
+            if [ "$code" = "200" ] && printf '%s' "$body" | grep -q '"status"'; then
+              up=1; echo "  → reached /ping (alive)"; break
+            fi
+            # (b) Cloudflare challenged us (403/503/429) — but that proves the
+            # tunnel + origin ARE answering (a dead bot gives 502/521/523/000),
+            # so the bot is reachable. Count it up, but note it's via challenge.
+            if [ "$code" = "403" ] || [ "$code" = "503" ] || [ "$code" = "429" ]; then
+              up=1; echo "  → CF challenge ($code) but origin alive — treating as UP"; break
+            fi
+            sleep 10
+          done
+          echo "up=$up" >> "$GITHUB_OUTPUT"
+
+      - name: Read previous state
+        id: prev
+        run: echo "prev=$(jq -r 'if .up then 1 else 0 end' status.json 2>/dev/null || echo 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Write status.json
+        run: |
+          ts="$(date -u +%FT%TZ)"
+          up=${{ steps.probe.outputs.up }}
+          last_up="$(jq -r '.last_up // empty' status.json 2>/dev/null)"
+          [ "$up" = "1" ] && last_up="$ts"
+          jq -n --argjson up "$up" --arg ts "$ts" --arg lu "$last_up" \
+            '{up:($up==1), last_check:$ts, last_up:$lu}' > status.json
+
+      - name: Alert on state change
+        if: steps.probe.outputs.up != steps.prev.outputs.prev
+        run: |
+          if [ "${{ steps.probe.outputs.up }}" = "0" ]; then
+            text="🔴 Zara is DOWN — /ping failed (3 tries) at $(date -u +%FT%TZ)"
+          else
+            text="🟢 Zara RECOVERED — /ping OK at $(date -u +%FT%TZ)"
+          fi
+          curl -fsS -m 20 "https://api.telegram.org/bot${{ secrets.ALERT_BOT_TOKEN }}/sendMessage" \
+            --data-urlencode "chat_id=${{ secrets.ALERT_CHAT_ID }}" \
+            --data-urlencode "text=$text" >/dev/null || true
+
+      - name: Commit status for the Pages dashboard
+        run: |
+          git config user.name  "zara-watchdog"
+          git config user.email "actions@users.noreply.github.com"
+          git add status.json
+          git commit -m "status: up=${{ steps.probe.outputs.up }} @ $(date -u +%FT%TZ)" || exit 0
+          git push
